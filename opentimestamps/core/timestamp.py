@@ -343,6 +343,23 @@ class DetachedTimestampFile:
 
         return DetachedTimestampFile(file_hash_op, timestamp)
 
+    def verify_git_path(self, path, fd, proof, root):
+        """Verify a git tree path proof against a trusted root
+
+        fd must be a binary file positioned at the start of the file this
+        detached timestamp was exported for. proof is the serialized git path
+        proof returned alongside this detached timestamp file. root is the
+        independently obtained 32-byte trusted git-tree timestamp root.
+
+        Returns None if the file contents, path, detached timestamp, and proof
+        all derive to an attestation at root; raises
+        opentimestamps.core.notary.VerificationError otherwise, including for
+        invalid paths and malformed proofs.
+        """
+        # Imported here to avoid a circular import between git and timestamp.
+        from opentimestamps.core.git import verify_git_path
+        return verify_git_path(self, path, fd, proof, root)
+
 
 def cat_then_unary_op(unary_op_cls, left, right):
     """Concatenate left and right, then perform a unary operation on them

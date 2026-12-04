@@ -21,6 +21,41 @@ returning inconsistent results between versions.
 
     python3 -m unittest discover -v
 
+## Git tree path proofs
+
+`GitTreeTimestamper(tree, bind_paths=True)` binds both file contents and their
+paths into the timestamp root, so a single file can be handed to a reviewer who
+only has a trusted 32-byte root, without giving away the rest of the tree.
+
+Exporting a proof for one blob (the root needs at least one attestation):
+
+```python
+import dbm
+from opentimestamps.core.git import GitTreeTimestamper
+from opentimestamps.core.notary import PendingAttestation
+
+stamper = GitTreeTimestamper(tree, db=dbm.open('cache.dbm', 'c'), bind_paths=True)
+stamper.timestamp.attestations.add(PendingAttestation('https://example.com'))
+
+root = stamper.timestamp.msg          # the 32-byte root to share out-of-band
+ots, proof = stamper.export_path('docs/spec.txt')   # two byte strings
+```
+
+Verifying it later, outside the repository:
+
+```python
+from opentimestamps.core.serialize import BytesDeserializationContext
+from opentimestamps.core.timestamp import DetachedTimestampFile
+
+detached = DetachedTimestampFile.deserialize(BytesDeserializationContext(ots))
+with open('spec.txt', 'rb') as fd:
+    detached.verify_git_path('docs/spec.txt', fd, proof, root)  # None on success
+```
+
+The check raises `opentimestamps.core.notary.VerificationError` if the file
+contents, the path, the ots, or the proof don't match the trusted root. Neither
+the ots nor the proof contains any other file's contents or path in plaintext.
+
 ## SSL Root Certificates
 
 On some MacOS setups SSL certificates may be missing. The following commands

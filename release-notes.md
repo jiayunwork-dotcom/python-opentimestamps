@@ -1,5 +1,19 @@
 # python-opentimestamps release notes
 
+## Unreleased
+
+* `GitTreeTimestamper` now accepts `bind_paths=True`. With path binding enabled
+  the root commits to both file contents and their paths relative to the tree
+  root: identical trees produce the same root regardless of the cache used,
+  while merely moving a file changes the root. The new
+  `GitTreeTimestamper.export_path(path)` method exports a self-contained
+  `(ots, proof)` pair for a single regular git blob, and
+  `DetachedTimestampFile.verify_git_path(path, fd, proof, root)` verifies that
+  blob against an independently obtained 32-byte trusted root without access to
+  the repository. The exported artifacts contain no other file's contents or
+  paths. Path binding requires the default SHA256 hash ops; omitting
+  `bind_paths` or passing `False` preserves the previous behavior exactly.
+
 ## v0.5.0
 
 ### Security Related Changes
