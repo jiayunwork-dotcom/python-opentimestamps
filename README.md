@@ -21,6 +21,38 @@ returning inconsistent results between versions.
 
     python3 -m unittest discover -v
 
+## Merging proofs and upgrading from calendars
+
+Two proofs for the same message can be combined into one. With
+`atomic=True` the merge is all-or-nothing: the other proof is validated
+first, and any error leaves both proofs unchanged. Attestations on the
+same operation path are unioned, so merging the same proof again adds
+nothing:
+
+```python
+from opentimestamps.core.serialize import BytesDeserializationContext
+from opentimestamps.core.timestamp import Timestamp
+
+other = Timestamp.deserialize(BytesDeserializationContext(other_bytes), digest)
+detached.timestamp.merge(other, atomic=True)   # returns None
+```
+
+A proof that still has pending attestations can be upgraded straight
+from its calendar with `merge_into`: every node whose message is the
+commitment and whose `PendingAttestation` URI is exactly the calendar's
+URL receives the calendar proof, atomically:
+
+```python
+from opentimestamps.calendar import RemoteCalendar
+
+calendar = RemoteCalendar('https://a.pool.opentimestamps.org')
+calendar.get_timestamp(commitment, merge_into=detached.timestamp)  # returns detached.timestamp
+```
+
+Both operations are serialized against each other on the same timestamp,
+and `all_attestations()` and `serialize()` always observe a single
+consistent version of the tree, even while another thread merges.
+
 ## Git tree path proofs
 
 `GitTreeTimestamper(tree, bind_paths=True)` binds both file contents and their

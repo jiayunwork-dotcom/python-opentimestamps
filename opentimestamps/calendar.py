@@ -15,6 +15,7 @@ import fnmatch
 
 from urllib.parse import urljoin, urlparse
 from opentimestamps.core.timestamp import Timestamp
+from opentimestamps.core.notary import PendingAttestation
 from opentimestamps.core.serialize import BytesDeserializationContext
 
 
@@ -97,18 +98,31 @@ class RemoteCalendar:
 
             return _read_timestamp(resp, digest)
 
-    def get_timestamp(self, commitment, timeout=None):
+    def get_timestamp(self, commitment, timeout=None, *, merge_into=None):
         """Get a timestamp for a given commitment
 
         Raises KeyError if the calendar doesn't have that commitment
+
+        If merge_into is a Timestamp, the calendar's timestamp is merged
+        into it instead of being returned: every node of merge_into whose
+        message is the commitment, and that has a PendingAttestation
+        whose URI is exactly this calendar's URL, receives the calendar
+        proof, and merge_into itself is returned. Raises KeyError if
+        merge_into has no such node. The update is atomic with respect to
+        other atomic merges and calendar updates on merge_into, and
+        doesn't happen at all if the request, the parsing, or the merge
+        fails; those errors are propagated unchanged.
         """
+        if merge_into is not None and not isinstance(merge_into, Timestamp):
+            raise ValueError("merge_into must be a Timestamp or None; got %r" % (merge_into.__class__,))
+
         req = urllib.request.Request(
             urljoin(self.url, 'timestamp/' + binascii.hexlify(commitment).decode('utf8')),
             headers=self.request_headers)
         try:
             with _opener.open(req, timeout=timeout) as resp:
                 if resp.status == 200:
-                    return _read_timestamp(resp, commitment)
+                    timestamp = _read_timestamp(resp, commitment)
 
                 else:
                     raise Exception("Unknown response from calendar: %d" % resp.status)
@@ -117,6 +131,23 @@ class RemoteCalendar:
                 raise CommitmentNotFoundError(get_sanitised_resp_msg(exp))
             else:
                 raise exp
+
+        if merge_into is None:
+            return timestamp
+
+        def has_pending_attestation_from_this_calendar(node):
+            if node.msg != commitment:
+                return False
+            for attestation in node.attestations:
+                if isinstance(attestation, PendingAttestation) and attestation.uri == self.url:
+                    return True
+            return False
+
+        matched = merge_into._merge_matching(timestamp, has_pending_attestation_from_this_calendar)
+        if not matched:
+            raise KeyError("Timestamp has no pending attestation for calendar %r" % (self.url,))
+
+        return merge_into
 
 
 class UrlWhitelist(set):

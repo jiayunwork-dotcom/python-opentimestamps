@@ -9,6 +9,7 @@
 # modified, propagated, or distributed except according to the terms contained
 # in the LICENSE file.
 
+import threading
 import unittest
 
 from opentimestamps.core.notary import *
@@ -60,6 +61,132 @@ class Test_Timestamp(unittest.TestCase):
         self.assertEqual(t1, t2)
 
         # FIXME: more tests
+
+    def test_merge_atomic(self):
+        """Atomically merging timestamps"""
+        target = Timestamp(b'a')
+        target.attestations.add(PendingAttestation('mine'))
+
+        other = Timestamp(b'a')
+        other.attestations.add(PendingAttestation('theirs'))
+        other_child = other.ops.add(OpAppend(b'y'))
+        other_child.attestations.add(PendingAttestation('theirs-child'))
+
+        # Success returns None, and witnesses on the same operation path
+        # are unioned
+        self.assertIsNone(target.merge(other, atomic=True))
+        self.assertEqual(target.attestations, {PendingAttestation('mine'), PendingAttestation('theirs')})
+        self.assertEqual(target.ops[OpAppend(b'y')].attestations, {PendingAttestation('theirs-child')})
+
+        # other is unchanged
+        self.assertEqual(other.attestations, {PendingAttestation('theirs')})
+        self.assertEqual(other.ops[OpAppend(b'y')].attestations, {PendingAttestation('theirs-child')})
+        self.assertEqual(len(other.ops), 1)
+
+        # Merging again doesn't add any witnesses
+        target.merge(other, atomic=True)
+        self.assertEqual(target.attestations, {PendingAttestation('mine'), PendingAttestation('theirs')})
+        self.assertEqual(len(target.ops), 1)
+        self.assertEqual(len(list(target.all_attestations())), 3)
+
+    def test_merge_atomic_type_error(self):
+        """Atomic merge of a non-Timestamp raises TypeError"""
+        target = Timestamp(b'a')
+        for not_a_timestamp in (None, b'a', 42, Timestamp):
+            with self.assertRaises(TypeError):
+                target.merge(not_a_timestamp, atomic=True)
+        self.assertEqual(target, Timestamp(b'a'))
+
+    def test_merge_atomic_different_messages(self):
+        """Atomic merge of timestamps for different messages raises ValueError"""
+        target = Timestamp(b'a')
+        other = Timestamp(b'b')
+        other.attestations.add(PendingAttestation('theirs'))
+
+        with self.assertRaises(ValueError):
+            target.merge(other, atomic=True)
+
+        # Nothing leaked from the failed merge
+        self.assertEqual(target, Timestamp(b'a'))
+        self.assertEqual(other.attestations, {PendingAttestation('theirs')})
+
+    def test_merge_atomic_message_mismatch(self):
+        """Atomic merge rejects a child whose message doesn't match the op"""
+        other = Timestamp(b'a')
+        other.attestations.add(PendingAttestation('theirs'))
+        # OpSet.__setitem__ doesn't validate the message for a new op
+        other.ops[OpSHA256()] = Timestamp(b'not-sha256-of-a')
+
+        target = Timestamp(b'a')
+        with self.assertRaises(ValueError):
+            target.merge(other, atomic=True)
+
+        # Nothing leaked: neither the attestation nor the op
+        self.assertEqual(target, Timestamp(b'a'))
+
+        # other is unchanged
+        self.assertEqual(other.attestations, {PendingAttestation('theirs')})
+        self.assertEqual(other.ops[OpSHA256()].msg, b'not-sha256-of-a')
+
+        # The legacy non-atomic merge still leaks partial changes
+        legacy_target = Timestamp(b'a')
+        with self.assertRaises(ValueError):
+            legacy_target.merge(other)
+        self.assertEqual(legacy_target.attestations, {PendingAttestation('theirs')})
+
+        legacy_target = Timestamp(b'a')
+        with self.assertRaises(ValueError):
+            legacy_target.merge(other, atomic=False)
+        self.assertEqual(legacy_target.attestations, {PendingAttestation('theirs')})
+
+    def test_merge_atomic_cycle(self):
+        """Atomic merge rejects a timestamp containing a cycle"""
+        other = Timestamp(b'a')
+        other.attestations.add(PendingAttestation('theirs'))
+        child = other.ops.add(OpAppend(b'y'))
+        # OpSet.__setitem__ doesn't validate the message for a new op,
+        # so a cycle back to the root can be created
+        child.ops[OpAppend(b'z')] = other
+
+        target = Timestamp(b'a')
+        with self.assertRaises(ValueError):
+            target.merge(other, atomic=True)
+
+        # Nothing leaked, and other is unchanged
+        self.assertEqual(target, Timestamp(b'a'))
+        self.assertEqual(other.attestations, {PendingAttestation('theirs')})
+        self.assertIs(other.ops[OpAppend(b'y')].ops[OpAppend(b'z')], other)
+
+    def test_merge_atomic_deeply_nested(self):
+        """Atomic merge of deeply nested timestamps doesn't overflow the stack"""
+        depth = 2000
+        other = Timestamp(b'a')
+        deepest = other
+        for i in range(depth):
+            deepest = deepest.ops.add(OpAppend(b'x'))
+        deepest.attestations.add(PendingAttestation('deep'))
+
+        target = Timestamp(b'a')
+        self.assertIsNone(target.merge(other, atomic=True))
+        self.assertEqual(target.ops[OpAppend(b'x')].ops[OpAppend(b'x')].msg, b'axx')
+
+        # And again, idempotently
+        target.merge(other, atomic=True)
+
+    def test_all_attestations_snapshot(self):
+        """all_attestations() iterates the version current at call time"""
+        t = Timestamp(b'a')
+        t.attestations.add(PendingAttestation('one'))
+        t.ops.add(OpAppend(b'x')).attestations.add(PendingAttestation('child'))
+
+        it = t.all_attestations()
+        t.attestations.add(PendingAttestation('two'))
+
+        self.assertEqual(sorted(att for msg, att in it),
+                         [PendingAttestation('child'), PendingAttestation('one')])
+
+
+
 
     def test_serialization(self):
         """Timestamp serialization/deserialization"""
@@ -150,6 +277,173 @@ class Test_Timestamp(unittest.TestCase):
         ctx = BytesDeserializationContext(b'\xff' + branch + branch)
         with self.assertRaises(DeserializationError):
             Timestamp.deserialize(ctx, b'')
+
+
+class Test_Timestamp_concurrency(unittest.TestCase):
+    def test_merge_completes_while_serialize_paused(self):
+        """A merge completes even while serialize() is paused in write_bytes"""
+        target = Timestamp(b'commitment')
+        target.attestations.add(PendingAttestation('a'))
+
+        other = Timestamp(b'commitment')
+        other.attestations.add(PendingAttestation('b'))
+
+        started = threading.Event()
+        release = threading.Event()
+
+        class PausingContext(BytesSerializationContext):
+            def write_bytes(self, value):
+                started.set()
+                release.wait(10)
+                super().write_bytes(value)
+
+        ctx = PausingContext()
+        errors = []
+
+        def do_serialize():
+            try:
+                target.serialize(ctx)
+            except Exception as exp:
+                errors.append(exp)
+
+        serialize_thread = threading.Thread(target=do_serialize, daemon=True)
+        serialize_thread.start()
+        try:
+            # The snapshot has been taken and serialize() is paused in
+            # write_bytes(); the merge must complete regardless
+            self.assertTrue(started.wait(10))
+
+            merge_done = threading.Event()
+            def do_merge():
+                target.merge(other, atomic=True)
+                merge_done.set()
+
+            merge_thread = threading.Thread(target=do_merge, daemon=True)
+            merge_thread.start()
+            merge_thread.join(10)
+            self.assertTrue(merge_done.is_set())
+        finally:
+            release.set()
+
+        serialize_thread.join(10)
+        self.assertFalse(serialize_thread.is_alive())
+        self.assertEqual(errors, [])
+
+        # The serialized bytes are the pre-merge version...
+        serialized = Timestamp.deserialize(BytesDeserializationContext(ctx.getbytes()), b'commitment')
+        self.assertEqual(serialized.attestations, {PendingAttestation('a')})
+
+        # ...while the timestamp itself has both attestations
+        self.assertEqual(target.attestations, {PendingAttestation('a'), PendingAttestation('b')})
+
+    def test_merge_completes_while_detached_serialize_paused(self):
+        """A merge completes while DetachedTimestampFile.serialize() is paused"""
+        target = Timestamp(b'\xaa' * 32)
+        target.attestations.add(PendingAttestation('a'))
+
+        other = Timestamp(b'\xaa' * 32)
+        other.attestations.add(PendingAttestation('b'))
+
+        started = threading.Event()
+        release = threading.Event()
+
+        class PausingContext(BytesSerializationContext):
+            def write_bytes(self, value):
+                started.set()
+                release.wait(10)
+                super().write_bytes(value)
+
+        ctx = PausingContext()
+        detached = DetachedTimestampFile(OpSHA256(), target)
+        errors = []
+
+        def do_serialize():
+            try:
+                detached.serialize(ctx)
+            except Exception as exp:
+                errors.append(exp)
+
+        serialize_thread = threading.Thread(target=do_serialize, daemon=True)
+        serialize_thread.start()
+        try:
+            self.assertTrue(started.wait(10))
+
+            merge_done = threading.Event()
+            def do_merge():
+                target.merge(other, atomic=True)
+                merge_done.set()
+
+            merge_thread = threading.Thread(target=do_merge, daemon=True)
+            merge_thread.start()
+            merge_thread.join(10)
+            self.assertTrue(merge_done.is_set())
+        finally:
+            release.set()
+
+        serialize_thread.join(10)
+        self.assertFalse(serialize_thread.is_alive())
+        self.assertEqual(errors, [])
+
+        # The merge landed before the timestamp snapshot was taken, so
+        # the exported proof is the post-merge version
+        exported = DetachedTimestampFile.deserialize(BytesDeserializationContext(ctx.getbytes()))
+        self.assertEqual(exported.timestamp.attestations, {PendingAttestation('a'), PendingAttestation('b')})
+        self.assertEqual(target.attestations, {PendingAttestation('a'), PendingAttestation('b')})
+
+    def test_atomic_merges_serialize_with_all_attestations(self):
+        """all_attestations() only ever observes one version of the tree"""
+        target = Timestamp(b'commitment')
+        n = 30
+        fanout = 8
+        done = threading.Event()
+        inconsistencies = []
+        errors = []
+
+        def reader():
+            try:
+                while not done.is_set():
+                    # attestations seen per node message
+                    seen = {}
+                    for msg, attestation in target.all_attestations():
+                        if isinstance(attestation, PendingAttestation) and attestation.uri.startswith('p:'):
+                            seen.setdefault(msg, set()).add(int(attestation.uri[2:]))
+                    # Each atomic merge adds p:i to every node together,
+                    # so a single version never has it on one node only
+                    versions = set(frozenset(v) for v in seen.values())
+                    if len(versions) > 1:
+                        inconsistencies.append(seen)
+            except Exception as exp:
+                errors.append(exp)
+
+        def merger():
+            try:
+                for i in range(n):
+                    other = Timestamp(b'commitment')
+                    for j in range(fanout):
+                        other.ops.add(OpAppend(bytes([j]))).attestations.add(PendingAttestation('p:%d' % i))
+                    target.merge(other, atomic=True)
+            except Exception as exp:
+                errors.append(exp)
+            finally:
+                done.set()
+
+        readers = [threading.Thread(target=reader, daemon=True) for _ in range(3)]
+        for thread in readers:
+            thread.start()
+        merger()
+        for thread in readers:
+            thread.join(10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(inconsistencies, [])
+
+        # All merges landed on every path
+        final = {}
+        for msg, attestation in target.all_attestations():
+            final.setdefault(msg, set()).add(attestation)
+        for j in range(fanout):
+            self.assertEqual(final[b'commitment' + bytes([j])],
+                             {PendingAttestation('p:%d' % i) for i in range(n)})
 
 
 class Test_DetachedTimestampFile(unittest.TestCase):

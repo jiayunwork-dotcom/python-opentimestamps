@@ -10,6 +10,7 @@
 # in the LICENSE file.
 
 import binascii
+import threading
 
 from bitcoin.core import CTransaction, SerializationError, b2lx, b2x
 
@@ -17,6 +18,19 @@ from opentimestamps.core.op import Op, CryptOp, OpSHA256, OpAppend, OpPrepend, M
 from opentimestamps.core.notary import TimeAttestation, BitcoinBlockHeaderAttestation, LitecoinBlockHeaderAttestation
 
 import opentimestamps.core.serialize
+
+_structure_lock = threading.RLock()
+"""Serializes structural changes to and consistent reads of timestamps
+
+Atomic merges and calendar updates hold this reentrant lock for their
+whole duration, so they can always be put in a serial order with respect
+to each other. Timestamp.serialize() and Timestamp.all_attestations()
+hold it only while taking a snapshot of the timestamp, so they observe a
+single version of the tree. The lock is never held while doing I/O; in
+particular it is always released before any ctx.write_bytes() call, so a
+caller paused in write_bytes() doesn't stop another thread from
+completing a merge.
+"""
 
 class OpSet(dict):
     """Set of operations"""
@@ -47,6 +61,76 @@ class OpSet(dict):
             raise ValueError("Can't change existing result timestamp: timestamps are for different messages")
 
         dict.__setitem__(self, op, new_timestamp)
+
+def _build_merge_plan(other, expected_msg):
+    """Validate other's structure and return an immutable plan for merging it
+
+    The returned plan is a (attestations, ops) tuple, with attestations a
+    frozenset and ops a tuple of (op, child plan) tuples.
+
+    Raises TypeError if other, or one of the timestamps it refers to,
+    isn't a Timestamp. Raises ValueError if other's message isn't
+    expected_msg, if the message of a timestamp in other isn't the result
+    of the op on the message of its parent, or if other contains a cycle.
+    """
+    if not isinstance(other, Timestamp):
+        raise TypeError("Can only merge Timestamps together")
+
+    if other.msg != expected_msg:
+        raise ValueError("Can't merge timestamps for different messages together")
+
+    # Iterative rather than recursive so that deeply nested timestamps
+    # can't overflow the stack. Each stack frame is
+    # [timestamp, op towards its parent, remaining ops iterator,
+    #  attestations, child plans]
+    stack = [[other, None, iter(other.ops.items()), frozenset(other.attestations), []]]
+    active = set((id(other),)) # ids of the timestamps on the stack, to detect cycles
+    completed = None
+    while stack:
+        node, op, remaining_ops, attestations, child_plans = stack[-1]
+        if completed is not None:
+            child_plans.append(completed)
+            completed = None
+
+        next_item = next(remaining_ops, None)
+        if next_item is None:
+            stack.pop()
+            active.discard(id(node))
+            completed = (op, (attestations, tuple(child_plans)))
+            continue
+
+        child_op, child = next_item
+        if not isinstance(child, Timestamp):
+            raise TypeError("Can only merge Timestamps together")
+
+        try:
+            expected_child_msg = child_op(node.msg)
+        except MsgValueError as exp:
+            raise ValueError("Invalid timestamp; message invalid for op %r: %r" % (child_op, exp)) from exp
+
+        if child.msg != expected_child_msg:
+            raise ValueError("Invalid timestamp; result of op %r doesn't match the message of the timestamp it points to" % (child_op,))
+
+        if id(child) in active:
+            raise ValueError("Can't merge a timestamp containing a cycle")
+
+        active.add(id(child))
+        stack.append([child, child_op, iter(child.ops.items()), frozenset(child.attestations), []])
+
+    return completed[1]
+
+def _apply_merge_plan(target, plan):
+    """Apply a merge plan returned by _build_merge_plan() to target
+
+    Never fails: the plan was validated against a message equal to
+    target's, so every op applies cleanly.
+    """
+    stack = [(target, plan)]
+    while stack:
+        node, (attestations, child_plans) = stack.pop()
+        node.attestations.update(attestations)
+        for op, child_plan in child_plans:
+            stack.append((node.ops.add(op), child_plan))
 
 class Timestamp:
     """Proof that one or more attestations commit to a message
@@ -81,11 +165,27 @@ class Timestamp:
     def __repr__(self):
         return 'Timestamp(<%s>)' % binascii.hexlify(self.__msg).decode('utf8')
 
-    def merge(self, other):
+    def merge(self, other, atomic=False):
         """Add all operations and attestations from another timestamp to this one
 
         Raises ValueError if the other timestamp isn't for the same message
+
+        With atomic=True the merge is all-or-nothing and returns None:
+        other is validated before anything is changed, and TypeError
+        (other isn't a Timestamp) or ValueError (different messages, a
+        cycle in other, or an op result not matching the message of the
+        timestamp it points to) leaves both timestamps unchanged.
+        Attestations on the same operation path are unioned, so merging
+        the same timestamp again adds nothing. Atomic merges are
+        serialized against each other and against calendar updates, and
+        serialize()/all_attestations() observe the tree either entirely
+        before or entirely after one. Omitting atomic or passing False
+        preserves the previous behavior exactly.
         """
+        if atomic:
+            Timestamp._atomic_merge((self,), other)
+            return None
+
         if not isinstance(other, Timestamp):
             raise TypeError("Can only merge Timestamps together")
 
@@ -98,34 +198,131 @@ class Timestamp:
             our_op_stamp = self.ops.add(other_op)
             our_op_stamp.merge(other_op_stamp)
 
+    @staticmethod
+    def _atomic_merge(targets, other):
+        """Merge other into every one of targets, atomically
+
+        Every target's message must equal other's. Raises TypeError or
+        ValueError like merge(atomic=True) does; on error no target is
+        modified, and neither is other.
+        """
+        targets = tuple(targets)
+        with _structure_lock:
+            if not targets:
+                return
+
+            plan = _build_merge_plan(other, targets[0].msg)
+
+            for target in targets[1:]:
+                if target.msg != other.msg:
+                    raise ValueError("Can't merge timestamps for different messages together")
+
+            for target in targets:
+                _apply_merge_plan(target, plan)
+
+    def _merge_matching(self, other, matches):
+        """Merge other into every timestamp in this tree that matches
+
+        matches(node) is called under the structure lock and must not
+        mutate anything; every node it returns true for must have the
+        same message as other. The selection and the merge are a single
+        critical section with respect to other atomic merges and calendar
+        updates.
+
+        Returns the matched nodes. Raises TypeError/ValueError like
+        merge(atomic=True) does, leaving this tree and other unchanged.
+        """
+        with _structure_lock:
+            targets = []
+            visited = set()
+            stack = [self]
+            while stack:
+                node = stack.pop()
+                if id(node) in visited:
+                    continue
+                visited.add(id(node))
+                if matches(node):
+                    targets.append(node)
+                stack.extend(node.ops.values())
+
+            if targets:
+                Timestamp._atomic_merge(targets, other)
+
+            return targets
+
+    def _snapshot(self):
+        """An immutable copy of this timestamp's structure
+
+        Returns a (msg, attestations, ops) tuple, with attestations a
+        frozenset and ops a tuple of (op, child snapshot) tuples. The
+        snapshot is taken atomically with respect to atomic merges and
+        calendar updates.
+        """
+        with _structure_lock:
+            # Same iterative traversal as _build_merge_plan()
+            stack = [[self, None, iter(self.ops.items()), frozenset(self.attestations), []]]
+            active = set((id(self),))
+            completed = None
+            while stack:
+                node, op, remaining_ops, attestations, children = stack[-1]
+                if completed is not None:
+                    children.append(completed)
+                    completed = None
+
+                next_item = next(remaining_ops, None)
+                if next_item is None:
+                    stack.pop()
+                    active.discard(id(node))
+                    completed = (op, (node.msg, attestations, tuple(children)))
+                    continue
+
+                child_op, child = next_item
+                if id(child) in active:
+                    raise ValueError("Can't snapshot a timestamp containing a cycle")
+
+                active.add(id(child))
+                stack.append([child, child_op, iter(child.ops.items()), frozenset(child.attestations), []])
+
+        return completed[1]
+
     def serialize(self, ctx):
-        if not len(self.attestations) and not len(self.ops):
+        # Serialize a consistent snapshot, so that a concurrent atomic
+        # merge or calendar update can't change the bytes produced
+        # halfway through, and so that such a merge doesn't have to wait
+        # for ctx writes to finish.
+        Timestamp._serialize_snapshot(self._snapshot(), ctx)
+
+    @staticmethod
+    def _serialize_snapshot(snapshot, ctx):
+        msg, attestations, ops = snapshot
+
+        if not len(attestations) and not len(ops):
             raise ValueError("An empty timestamp can't be serialized")
 
-        sorted_attestations = sorted(self.attestations)
+        sorted_attestations = sorted(attestations)
         if len(sorted_attestations) > 1:
             for attestation in sorted_attestations[0:-1]:
                 ctx.write_bytes(b'\xff\x00')
                 attestation.serialize(ctx)
 
-        if len(self.ops) == 0:
+        if len(ops) == 0:
             ctx.write_bytes(b'\x00')
             sorted_attestations[-1].serialize(ctx)
 
-        elif len(self.ops) > 0:
+        elif len(ops) > 0:
             if len(sorted_attestations) > 0:
                 ctx.write_bytes(b'\xff\x00')
                 sorted_attestations[-1].serialize(ctx)
 
-            sorted_ops = sorted(self.ops.items(), key=lambda item: item[0])
-            for op, stamp in sorted_ops[0:-1]:
+            sorted_ops = sorted(ops, key=lambda item: item[0])
+            for op, stamp_snapshot in sorted_ops[0:-1]:
                 ctx.write_bytes(b'\xff')
                 op.serialize(ctx)
-                stamp.serialize(ctx)
+                Timestamp._serialize_snapshot(stamp_snapshot, ctx)
 
-            last_op, last_stamp = sorted_ops[-1]
+            last_op, last_stamp_snapshot = sorted_ops[-1]
             last_op.serialize(ctx)
-            last_stamp.serialize(ctx)
+            Timestamp._serialize_snapshot(last_stamp_snapshot, ctx)
 
     @classmethod
     def deserialize(cls, ctx, initial_msg, _recursion_limit=256):
@@ -189,12 +386,22 @@ class Timestamp:
         """Iterate over all attestations recursively
 
         Returns iterable of (msg, attestation)
-        """
-        for attestation in self.attestations:
-            yield (self.msg, attestation)
 
-        for op_stamp in self.ops.values():
-            yield from op_stamp.all_attestations()
+        The iteration is over a single consistent snapshot, taken when
+        all_attestations() is called: a concurrent atomic merge or
+        calendar update happens either entirely before or entirely after
+        the snapshot.
+        """
+        return Timestamp._snapshot_attestations(self._snapshot())
+
+    @staticmethod
+    def _snapshot_attestations(snapshot):
+        msg, attestations, ops = snapshot
+        for attestation in attestations:
+            yield (msg, attestation)
+
+        for op, child_snapshot in ops:
+            yield from Timestamp._snapshot_attestations(child_snapshot)
 
     def str_tree(self, indent=0, verbosity=0):
         """Convert to tree (for debugging)"""

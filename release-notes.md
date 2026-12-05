@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+* `Timestamp.merge(other, atomic=True)` merges proofs all-or-nothing:
+  the other timestamp is fully validated first (same root message, no
+  cycles, every child message matching the op on its parent's message),
+  and any `TypeError`/`ValueError` leaves both timestamps unchanged.
+  Previously a failing merge could leave partial changes - extra
+  attestations - in the target. Attestations on the same operation path
+  are unioned and re-merging is idempotent. Omitting `atomic` or passing
+  `False` preserves the previous behavior exactly.
+* `RemoteCalendar.get_timestamp(commitment, timeout=None, *,
+  merge_into=None)` can now update an existing proof in place: the
+  calendar proof is merged into every node whose message is the
+  commitment and whose `PendingAttestation` URI is exactly the
+  calendar's URL, and `merge_into` itself is returned. A non-`Timestamp`
+  `merge_into` raises `ValueError` before any request, and no matching
+  node raises `KeyError`.
+* Atomic merges and calendar updates on the same timestamp are
+  serialized against each other, and `Timestamp.all_attestations()` and
+  `Timestamp.serialize()` (including via
+  `DetachedTimestampFile.serialize()`) always observe a single
+  consistent version of the tree without blocking concurrent merges
+  while writing.
 * `GitTreeTimestamper` now accepts `bind_paths=True`. With path binding enabled
   the root commits to both file contents and their paths relative to the tree
   root: identical trees produce the same root regardless of the cache used,
