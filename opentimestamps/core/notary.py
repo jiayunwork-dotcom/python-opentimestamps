@@ -286,11 +286,37 @@ class BitcoinBlockHeaderAttestation(TimeAttestation):
     def __hash__(self):
         return hash(self.height)
 
-    def verify_against_blockheader(self, digest, block_header):
+    def verify_against_blockheader(self, digest, block_header=None, view=None, *, header=None):
         """Verify attestation against a block header
 
         Returns the block time on success; raises VerificationError on failure.
+
+        `block_header` (also accepted as the `header` keyword) is the
+        candidate block header. When `view` is a BitcoinAudit snapshot (a
+        ``opentimestamps.bitcoin.BitcoinAuditView``), the candidate header must
+        be the exact header pinned by that view at this attestation's height:
+        the view must contain a header at ``self.height`` and the supplied
+        header's hash must match the pinned header's hash. A missing height,
+        a hash mismatch, or a view of the wrong type raises VerificationError.
+        Omitting `view` preserves the original behavior exactly.
         """
+
+        # The task description refers to this argument as `header`; accept
+        # both keyword spellings without breaking the historical name.
+        if block_header is None and header is not None:
+            block_header = header
+
+        if view is not None:
+            # Lazy import to avoid a core -> non-core import cycle; the view
+            # class lives in opentimestamps.bitcoin alongside BitcoinAudit.
+            from opentimestamps.bitcoin import BitcoinAuditView
+
+            if not isinstance(view, BitcoinAuditView):
+                raise VerificationError(
+                    "view must be a BitcoinAudit snapshot returned by "
+                    "BitcoinAudit.snapshot(); got %r" % (type(view).__name__,))
+
+            view.verify_header_at(self.height, block_header)
 
         if len(digest) != 32:
             raise VerificationError("Expected digest with length 32 bytes; got %d bytes" % len(digest))

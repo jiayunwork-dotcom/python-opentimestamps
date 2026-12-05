@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+* Added `opentimestamps.bitcoin.BitcoinAudit`, a reorg-aware, revisioned
+  chain of trusted `CBlockHeader` objects. `BitcoinAudit(height, header)`
+  starts at revision 0 from one trusted header;
+  `replace_suffix(revision, fork_height, headers)` retains the prefix through
+  `fork_height` and appends a hash-linked `CBlockHeader` sequence (empty
+  allowed), returning the incremented revision. Stale revisions, off-chain
+  fork heights, broken header links, and invalid arguments raise
+  `VerificationError` without changing the chain or revision; the revision
+  compare-and-swap makes concurrent same-revision replacements have at most
+  one winner.
+* `BitcoinAudit.watch(key, proof, fd)` registers a `DetachedTimestampFile`
+  under a unique non-empty string key after reading the binary stream from
+  the start and checking its digest against the proof. Read failures, digest
+  mismatches, duplicate keys, and invalid arguments raise
+  `VerificationError` and register nothing.
+* `BitcoinAudit.snapshot()` returns an immutable `BitcoinAuditView` pinning
+  the revision, chain headers, and registrations. `view.depth(key)` reports
+  the maximum confirmation count (`tip_height - attestation_height + 1`) of
+  Bitcoin attestation nodes whose digest matches the pinned header Merkle
+  root at the same height; no match returns 0 and an unknown key raises
+  `KeyError`. Views are stable against later chain replacements, proof
+  mutation, and new registrations, do not block replacements, and `depth`
+  uses an index extracted at snapshot time rather than re-reading files or
+  traversing the original proofs.
+* `make_timestamp_from_block(..., view=...)` and
+  `BitcoinBlockHeaderAttestation.verify_against_blockheader(..., view=...)`
+  now accept an optional snapshot view and require the supplied block/header
+  hash at the relevant height to match the header pinned in the view. A
+  missing height, a hash mismatch, or a view of the wrong type raises
+  `VerificationError`. Omitting `view` preserves the previous behavior
+  exactly.
 * `GitTreeTimestamper` now accepts `bind_paths=True`. With path binding enabled
   the root commits to both file contents and their paths relative to the tree
   root: identical trees produce the same root regardless of the cache used,

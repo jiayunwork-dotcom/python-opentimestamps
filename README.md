@@ -56,6 +56,72 @@ The check raises `opentimestamps.core.notary.VerificationError` if the file
 contents, the path, the ots, or the proof don't match the trusted root. Neither
 the ots nor the proof contains any other file's contents or path in plaintext.
 
+## Reorg-aware Bitcoin audit
+
+`opentimestamps.bitcoin.BitcoinAudit` keeps a versioned chain of trusted
+`CBlockHeader` objects and binds watched `DetachedTimestampFile` proofs to
+immutable snapshots. After a Bitcoin reorganization the audit moves to the new
+chain with an optimistic revision token, while every old snapshot still re-checks
+the old chain's conclusions.
+
+```python
+import hashlib, io
+from bitcoin.core import CBlockHeader
+from opentimestamps.core.op import OpSHA256
+from opentimestamps.core.timestamp import DetachedTimestampFile
+from opentimestamps.core.notary import BitcoinBlockHeaderAttestation
+from opentimestamps.bitcoin import BitcoinAudit, make_timestamp_from_block
+
+# 1) Start from one trusted header; the chain revision is 0.
+audit = BitcoinAudit(height=100, header=trusted_header_at_100)
+
+# 2) Replace the suffix after fork_height (inclusive) with a linked header
+#    sequence (may be empty). Each header's hashPrevBlock must match the
+#    previous header's hash; proof-of-work is the caller's responsibility.
+#    Returns the new revision; stale revisions / bad forks raise
+#    VerificationError without touching the chain or revision.
+revision = audit.replace_suffix(revision=0, fork_height=100, headers=[h101, h102, ...])
+
+# 3) Register a timestamped file. `proof` is the DetachedTimestampFile (or its
+#    serialized .ots bytes); fd is the file's binary stream at the start.
+#    The stream digest must equal proof.file_digest.
+file_bytes = open('contract.pdf', 'rb').read()
+proof = DetachedTimestampFile(OpSHA256(), timestamp_from_contract)  # from a .ots
+audit.watch(key='contract.pdf', proof=proof, fd=io.BytesIO(file_bytes))
+
+# 4) Pin the chain and registrations at one instant.
+view = audit.snapshot()
+view.revision                 # chain revision at snapshot time
+view.depth('contract.pdf')     # max confirmations of matching Bitcoin proofs;
+                               # tip_height - attestation_height + 1; 0 if none;
+                               # KeyError for an unknown key.
+```
+
+Generation and verification can be bound to a snapshot. When `view` is given,
+the supplied block/header hash at the relevant height must equal the header
+pinned in the view at that height; a missing height, a hash mismatch, or a
+non-snapshot `view` raises `VerificationError`. Omitting `view` keeps the
+original behavior:
+
+```python
+# Generate a proof from a block only if the block belongs to the pinned chain.
+stamp = make_timestamp_from_block(digest, block, blockheight=103, view=view)
+
+# Verify an attestation against the supplied header, additionally binding it
+# to the snapshot's header at the attestation height.
+attestation = BitcoinBlockHeaderAttestation(103)
+block_time = attestation.verify_against_blockheader(digest, header, view=view)
+```
+
+After a reorg, install the alternative suffix with the current revision and take
+a new snapshot; the old `view` is unaffected by later replacements, proof
+mutation, or new registrations and never blocks `replace_suffix`. `view.depth`
+uses a frozen index extracted at snapshot time, so queries neither re-read
+watched files nor walk the original timestamp trees. Concurrent replacements
+against the same revision have at most one winner. A complete runnable
+walkthrough with synthetic headers is at
+`examples/bitcoin_audit_reorg.py`.
+
 ## SSL Root Certificates
 
 On some MacOS setups SSL certificates may be missing. The following commands
